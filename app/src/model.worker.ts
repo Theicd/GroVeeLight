@@ -99,6 +99,25 @@ let activeInterrupt: InterruptableStoppingCriteria | null = null;
 let inferenceBackend: InferenceBackend = "auto";
 
 let webGpuAdapterProbe: boolean | null = null;
+let modelLoadInFlight = false;
+
+const MOBILE_UA_RE = /Android|iPhone|iPad|iPod|Mobile|webOS|BlackBerry|IEMobile|Opera Mini/i;
+
+const isLikelyMobileDevice = (): boolean => {
+  const ua = (self.navigator?.userAgent ?? "").toString();
+  return MOBILE_UA_RE.test(ua);
+};
+
+/** WebGPU on many phones exposes an adapter but lacks GatherBlockQuantized for q4 Gemma. */
+const isUnsupportedWebGpuKernelError = (err: unknown): boolean => {
+  const raw = err instanceof Error ? err.message : String(err);
+  const lower = raw.toLowerCase();
+  return (
+    lower.includes("gatherblockquantized") ||
+    lower.includes("could not find an implementation") ||
+    lower.includes("error_code: 9")
+  );
+};
 
 const resetWebGpuProbe = () => {
   webGpuAdapterProbe = null;
@@ -189,6 +208,15 @@ const postLoadFailureOnce = (err: unknown) => {
 };
 
 self.onunhandledrejection = (ev: PromiseRejectionEvent) => {
+  if (modelLoadInFlight && isUnsupportedWebGpuKernelError(ev.reason)) {
+    console.warn("[GROVEE LIGHT worker] WebGPU q4 op missing — WASM fallback expected:", ev.reason);
+    try {
+      ev.preventDefault();
+    } catch {
+      /* ignore */
+    }
+    return;
+  }
   console.error("[GROVEE LIGHT worker] unhandledrejection:", ev.reason);
   try {
     ev.preventDefault();
@@ -380,10 +408,19 @@ const loadTextModel = async (modelId: string, dtype: LoadMessage["dtype"]) => {
 
   const cached = modelCache.get(modelId);
   if (cached) {
-    if (pref === "auto") return cached;
-    if (pref === "webgpu" && cached.device === "webgpu") return cached;
-    if (pref === "wasm" && cached.device === "wasm") return cached;
-    modelCache.delete(modelId);
+    if (pref === "auto") {
+      if (isLikelyMobileDevice() && cached.device === "webgpu") {
+        modelCache.delete(modelId);
+      } else {
+        return cached;
+      }
+    } else if (pref === "webgpu" && cached.device === "webgpu") {
+      return cached;
+    } else if (pref === "wasm" && cached.device === "wasm") {
+      return cached;
+    } else {
+      modelCache.delete(modelId);
+    }
   }
 
   if (pref === "wasm") {
@@ -391,31 +428,43 @@ const loadTextModel = async (modelId: string, dtype: LoadMessage["dtype"]) => {
     return await tryWasm();
   }
 
+  const fallbackToWasm = async (reason: "mobile" | "webgpu-missing-op" | "webgpu-error" | "no-adapter") => {
+    const statusByReason: Record<typeof reason, string> = {
+      mobile: `טלפון/טאבלט — טוען ${modelId} על WASM (מעבד)…`,
+      "webgpu-missing-op": `WebGPU בטלפון לא תומך ב-q4 — עובר ל-WASM (מעבד)…`,
+      "webgpu-error": `WebGPU error — using WASM (CPU) for ${modelId}.`,
+      "no-adapter": `No WebGPU adapter — loading ${modelId} on WASM (CPU).`,
+    };
+    post({ type: "status", text: statusByReason[reason] });
+    return await tryWasm();
+  };
+
   if (pref === "webgpu") {
     if (await hasRunnableWebGpuAdapter()) {
       post({ type: "status", text: `Loading ${modelId} on WebGPU…` });
       try {
         return await tryWebGpu();
-      } catch {
-        post({ type: "status", text: `WebGPU error — using WASM (CPU) for ${modelId}.` });
-        return await tryWasm();
+      } catch (e) {
+        return await fallbackToWasm(isUnsupportedWebGpuKernelError(e) ? "webgpu-missing-op" : "webgpu-error");
       }
     }
-    post({ type: "status", text: `No WebGPU adapter — loading ${modelId} on WASM (CPU).` });
-    return await tryWasm();
+    return await fallbackToWasm("no-adapter");
+  }
+
+  // Auto: phones must use WASM — mobile WebGPU often lacks GatherBlockQuantized for Gemma q4.
+  if (isLikelyMobileDevice()) {
+    return await fallbackToWasm("mobile");
   }
 
   if (await hasRunnableWebGpuAdapter()) {
     try {
       return await tryWebGpu();
-    } catch {
-      post({ type: "status", text: `WebGPU error — using WASM (CPU) for ${modelId}.` });
-      return await tryWasm();
+    } catch (e) {
+      return await fallbackToWasm(isUnsupportedWebGpuKernelError(e) ? "webgpu-missing-op" : "webgpu-error");
     }
   }
 
-  post({ type: "status", text: `No WebGPU adapter — loading ${modelId} on WASM (CPU).` });
-  return await tryWasm();
+  return await fallbackToWasm("no-adapter");
 };
 
 type ChatMsg = { role: string; content: string };
@@ -480,11 +529,16 @@ self.onmessage = async (event: MessageEvent<WorkerInput>) => {
         post({ type: "loaded", modelId: chatSlot.modelId, device: chatSlot.device });
         return;
       }
-      const loaded = await loadTextModel(message.modelId, message.dtype);
-      chatSlot.generator = loaded.generator;
-      chatSlot.device = loaded.device;
-      chatSlot.modelId = message.modelId;
-      post({ type: "loaded", modelId: chatSlot.modelId, device: chatSlot.device });
+      modelLoadInFlight = true;
+      try {
+        const loaded = await loadTextModel(message.modelId, message.dtype);
+        chatSlot.generator = loaded.generator;
+        chatSlot.device = loaded.device;
+        chatSlot.modelId = message.modelId;
+        post({ type: "loaded", modelId: chatSlot.modelId, device: chatSlot.device });
+      } finally {
+        modelLoadInFlight = false;
+      }
       return;
     }
 

@@ -66,7 +66,7 @@ const GEMMA_MODEL_ID = "onnx-community/gemma-3-1b-it-ONNX";
 const GEMMA_HF_BASE = "google/gemma-3-1b-it";
 /** GROVEE LIGHT — text-only; Gemma 3 1B has no vision encoder. */
 const VISION_ENABLED = false;
-const SETTINGS_STORAGE_KEY = "grovee_light_settings_v2";
+const SETTINGS_STORAGE_KEY = "grovee_light_settings_v3";
 const CHATS_STORAGE_KEY = "grovee_light_chats_v1";
 
 /** Friendly product tips while Gemma 3 downloads — GROVEE LIGHT. */
@@ -111,6 +111,14 @@ type TunableModelSettings = {
 
 type InferenceBackendPreference = "auto" | "webgpu" | "wasm";
 
+const isLikelyMobileBrowser = (): boolean => {
+  if (typeof navigator === "undefined") return false;
+  return /Android|iPhone|iPad|iPod|Mobile|webOS|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
+};
+
+const defaultInferenceBackend = (): InferenceBackendPreference =>
+  isLikelyMobileBrowser() ? "wasm" : "auto";
+
 type AppSettings = {
   hfRemoteHost: string;
   inferenceBackend: InferenceBackendPreference;
@@ -134,7 +142,7 @@ const defaultGemmaSettings: TunableModelSettings = {
 
 const defaultAppSettings = (): AppSettings => ({
   hfRemoteHost: "",
-  inferenceBackend: "auto",
+  inferenceBackend: defaultInferenceBackend(),
   gemma: { ...defaultGemmaSettings },
 });
 
@@ -488,9 +496,9 @@ function SettingsModal({
   };
 
   const backendOptions: { id: InferenceBackendPreference; label: string; hint: string }[] = [
-    { id: "auto", label: "Auto", hint: "WebGPU אם אפשר, אחרת WASM" },
-    { id: "wasm", label: "WASM", hint: "מעבד — יציב" },
-    { id: "webgpu", label: "WebGPU", hint: "GPU — מהיר יותר" },
+    { id: "auto", label: "Auto", hint: "מחשב: WebGPU; טלפון: WASM" },
+    { id: "wasm", label: "WASM", hint: "מעבד — מומלץ בטלפון" },
+    { id: "webgpu", label: "WebGPU", hint: "GPU — מחשב בלבד" },
   ];
 
   return (
