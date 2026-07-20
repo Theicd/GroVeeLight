@@ -1,6 +1,6 @@
 # GROVEE LIGHT
 
-Repository: [github.com/Theicd/GroVeeLight](https://github.com/Theicd/GroVeeLight)
+Repository: https://theicd.github.io/GroVeeLight/docs/index.html
 
 Lightweight browser chat running **Gemma 3 1B** (`google/gemma-3-1b-it`) locally via WebGPU or WASM — optimized for phones and low-RAM devices.
 
